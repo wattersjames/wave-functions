@@ -146,14 +146,24 @@ jobs:
         run: *check
       - name: Fail if the review is missing
         if: steps.due.outputs.run == 'true' && steps.first.outputs.posted == '0' && (steps.second.outputs.posted || '0') == '0'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # On a pull_request run, the Claude action refuses when this file differs from the default branch: expected,
           # not a failure. GITHUB_SHA is the PR's merge commit there. A manual run uses the default branch's copy, so
           # Claude does run, and a missing summary is a real failure.
           f=.github/workflows/claude-code-review.yml
-          blob() { gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=$1" --jq .sha 2>/dev/null || echo "none"; }
-          if [ "$(blob "$GITHUB_SHA")" != "$(blob "${{ github.event.repository.default_branch }}")" ]; then
+          # Only a 404 means the file isn't there. Any other error fails the job, so it can't hide a missed review.
+          blob() {
+            local out
+            if out="$(gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=$1" --jq .sha 2>&1)"; then echo "$out"
+            elif [[ "$out" == *"HTTP 404"* ]]; then echo none
+            else echo "$out" >&2; return 1; fi
+          }
+          this="$(blob "$GITHUB_SHA")"
+          default="$(blob "$DEFAULT_BRANCH")"
+          if [ "$this" != "$default" ]; then
             echo "::warning::This PR changes $f, so Claude could not review it."; exit 0
           fi
           echo "::error::Claude finished without posting its review summary."; exit 1
