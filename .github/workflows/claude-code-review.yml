@@ -8,7 +8,7 @@ name: Code Review
 # - To review again, or to cover an older PR: Actions > Code Review > Run workflow, with the PR number.
 # Advisory: Claude comments and never approves.
 # Needs: the Claude GitHub App on this repo, and the secret CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`).
-# Without the secret (or on a PR from a fork, which gets no secrets) the review is skipped with a warning.
+# Without the secret, and on any PR from a fork, the review is skipped with a warning.
 
 on:
   pull_request:
@@ -36,7 +36,9 @@ jobs:
       id-token: write
     env:
       PR: ${{ github.event.pull_request.number || inputs.pr }}
-      MARKER: "<!-- claude-pr-review -->"
+      # Any summary starts with REVIEWED; this run's own summary has RUN_MARKER, so overlapping runs can't hide a miss.
+      REVIEWED: "<!-- claude-pr-review"
+      RUN_MARKER: "<!-- claude-pr-review run=${{ github.run_id }}-${{ github.run_attempt }} -->"
       GH_TOKEN: ${{ github.token }}
       HAS_CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
       DRAFT: ${{ github.event.pull_request.draft || false }}
@@ -45,14 +47,16 @@ jobs:
         id: due
         run: |
           set -euo pipefail
-          count() { gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
-            --jq '.[] | select(.user.login == "claude[bot]" and (.body | contains(env.MARKER))) | .id' | wc -l | tr -d ' '; }
-          before="$(count)"
-          echo "before=$before" >> "$GITHUB_OUTPUT"
+          reviewed="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "claude[bot]" and (.body | contains(env.REVIEWED))) | .id' | wc -l | tr -d ' ')"
+          head_repo="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.head.repo.full_name // "deleted"')"
           if [ "$HAS_CLAUDE_TOKEN" != true ]; then
             echo "::warning::No CLAUDE_CODE_OAUTH_TOKEN available, so Claude did not review this PR."; run=false
+          elif [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
+            # A manual run has the secret, so never start it in a checkout an outsider controls (hooks, MCP config).
+            echo "::warning::This PR comes from another repository ($head_repo), so Claude did not review it."; run=false
           elif [ "$DRAFT" = true ]; then echo "Draft: reviewed when it is marked ready."; run=false
-          elif [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$before" -gt 0 ]; then echo "Already reviewed."; run=false
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$reviewed" -gt 0 ]; then echo "Already reviewed."; run=false
           else run=true; fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
@@ -86,7 +90,7 @@ jobs:
                gh pr comment ${{ env.PR }} --body-file ${{ runner.temp }}/claude-review.md
                Use this shape, and be honest about anything you did not read:
 
-               ${{ env.MARKER }}
+               ${{ env.RUN_MARKER }}
                ## Claude code review
                **Result:** <"No defects found", or the number of defects>, reviewed at <short head commit>.
                <one line per defect: severity, file:line, what goes wrong>
@@ -101,9 +105,9 @@ jobs:
         if: steps.due.outputs.run == 'true'
         run: |
           set -euo pipefail
-          after="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
-            --jq '.[] | select(.user.login == "claude[bot]" and (.body | contains(env.MARKER))) | .id' | wc -l | tr -d ' ')"
-          [ "$after" -gt "${{ steps.due.outputs.before }}" ] && exit 0
+          posted="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "claude[bot]" and (.body | contains(env.RUN_MARKER))) | .id' | wc -l | tr -d ' ')"
+          [ "$posted" -gt 0 ] && exit 0
           # On a pull_request run, the Claude action refuses when this file differs from the default branch: expected,
           # not a failure. GITHUB_SHA is the PR's merge commit there. A manual run uses the default branch's copy, so
           # Claude does run, and a missing summary is a real failure.
